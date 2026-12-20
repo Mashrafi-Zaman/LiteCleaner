@@ -1,0 +1,9 @@
+/target/
+/dist/
+LiteCleaner_prev*.exe
+LiteCleaner-Check-Results.txt
+LiteCleaner-GUI-Check.png
+*.log
+*.tmp
+.DS_Store
+Thumbs.db
