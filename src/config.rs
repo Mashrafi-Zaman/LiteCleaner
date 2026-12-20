@@ -29,6 +29,8 @@ pub struct AppConfig {
     pub registry_exclusions: BTreeSet<String>,
     /// Skip confirmation prompt when clicking "Run Cleaner".
     pub skip_clean_confirm: bool,
+    /// Skip prompt to close running apps before Custom Clean.
+    pub skip_close_prompt: bool,
     /// Prompt to back up registry before fixing issues.
     pub prompt_registry_backup: bool,
     /// Show system components & updates in Uninstall Manager.
@@ -58,6 +60,7 @@ impl Default for AppConfig {
             registry_categories: BTreeSet::new(),
             registry_exclusions: BTreeSet::new(),
             skip_clean_confirm: false,
+            skip_close_prompt: false,
             prompt_registry_backup: true,
             show_system_components: false,
             theme_mode: ThemeMode::System,

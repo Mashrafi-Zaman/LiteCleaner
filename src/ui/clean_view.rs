@@ -8,7 +8,8 @@ use crossbeam_channel::Receiver;
 use egui::{Align, Layout, Rounding, ScrollArea, Stroke, Ui, Vec2};
 
 use crate::cleaner::{
-    grouped_rules, spawn_clean_job, CleanOptions, CleanProgress, CleanRule, CleanSummary, CleanTab,
+    grouped_rules, running_apps_for_rules, spawn_clean_job, CleanOptions, CleanProgress, CleanRule,
+    CleanSummary, CleanTab, RunningAppConflict,
 };
 use crate::config::AppConfig;
 use crate::format::{format_bytes, format_count};
@@ -31,6 +32,10 @@ pub struct CleanViewState {
     pub cancel_flag: Arc<AtomicBool>,
     pub show_confirm_clean: bool,
     pub pending_single_clean: Option<String>,
+    pub show_close_prompt: bool,
+    pub pending_close_apps: Vec<RunningAppConflict>,
+    pub approved_close_exes: Vec<String>,
+    pub pending_clean_ids: Option<std::collections::BTreeSet<String>>,
     pub show_custom_paths: bool,
     pub show_excludes: bool,
     pub show_cookies: bool,
@@ -52,6 +57,10 @@ impl CleanViewState {
             cancel_flag: Arc::new(AtomicBool::new(false)),
             show_confirm_clean: false,
             pending_single_clean: None,
+            show_close_prompt: false,
+            pending_close_apps: Vec::new(),
+            approved_close_exes: Vec::new(),
+            pending_clean_ids: None,
             show_custom_paths: false,
             show_excludes: false,
             show_cookies: false,
@@ -94,8 +103,22 @@ impl CleanViewState {
         }
     }
 
-    fn start_job(&mut self, config: &AppConfig, delete: bool) {
-        self.start_job_with_ids(config, config.clean_selected.clone(), delete);
+    fn begin_clean_flow(
+        &mut self,
+        config: &AppConfig,
+        selected: std::collections::BTreeSet<String>,
+    ) {
+        if !config.skip_close_prompt {
+            let conflicts = running_apps_for_rules(&self.rules, &selected);
+            if !conflicts.is_empty() {
+                self.pending_close_apps = conflicts;
+                self.approved_close_exes.clear();
+                self.pending_clean_ids = Some(selected);
+                self.show_close_prompt = true;
+                return;
+            }
+        }
+        self.start_job_with_ids(config, selected, true, Vec::new());
     }
 
     fn start_job_with_ids(
@@ -103,13 +126,16 @@ impl CleanViewState {
         config: &AppConfig,
         selected: std::collections::BTreeSet<String>,
         delete: bool,
+        close_exes: Vec<String>,
     ) {
         let (tx, rx) = crossbeam_channel::unbounded();
         self.cancel_flag = Arc::new(AtomicBool::new(false));
         self.running = true;
         self.running_is_clean = delete;
         self.progress = 0.0;
-        self.current_label = if delete {
+        self.current_label = if delete && !close_exes.is_empty() {
+            format!("Closing {} running application(s)...", close_exes.len())
+        } else if delete {
             "Preparing cleanup...".to_string()
         } else {
             "Analyzing selected items...".to_string()
@@ -121,6 +147,7 @@ impl CleanViewState {
             exclude_paths: config.exclude_paths.clone(),
             cookies_to_keep: config.cookies_to_keep.clone(),
             secure_delete: config.secure_delete,
+            close_exes,
         };
         spawn_clean_job(
             self.rules.clone(),
@@ -185,7 +212,7 @@ impl CleanViewState {
                                 .clicked()
                             {
                                 if config.skip_clean_confirm {
-                                    self.start_job(config, true);
+                                    self.begin_clean_flow(config, config.clean_selected.clone());
                                 } else {
                                     self.show_confirm_clean = true;
                                 }
@@ -198,7 +225,12 @@ impl CleanViewState {
                                 )
                                 .clicked()
                             {
-                                self.start_job(config, false);
+                                self.start_job_with_ids(
+                                    config,
+                                    config.clean_selected.clone(),
+                                    false,
+                                    Vec::new(),
+                                );
                             }
                         }
                     });
@@ -391,10 +423,14 @@ impl CleanViewState {
                     if delete && (has_caution || !config.skip_clean_confirm) {
                         self.pending_single_clean = Some(rule_id);
                         self.show_confirm_clean = true;
+                    } else if delete {
+                        let mut set = std::collections::BTreeSet::new();
+                        set.insert(rule_id);
+                        self.begin_clean_flow(config, set);
                     } else {
                         let mut set = std::collections::BTreeSet::new();
                         set.insert(rule_id);
-                        self.start_job_with_ids(config, set, delete);
+                        self.start_job_with_ids(config, set, false, Vec::new());
                     }
                 }
             });
@@ -445,6 +481,10 @@ impl CleanViewState {
         if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.show_confirm_clean = false;
             self.pending_single_clean = None;
+            self.show_close_prompt = false;
+            self.pending_close_apps.clear();
+            self.approved_close_exes.clear();
+            self.pending_clean_ids = None;
             self.show_custom_paths = false;
             self.show_excludes = false;
             self.show_cookies = false;
@@ -482,13 +522,14 @@ impl CleanViewState {
                             .clicked()
                         {
                             self.show_confirm_clean = false;
-                            if let Some(id) = self.pending_single_clean.take() {
+                            let ids = if let Some(id) = self.pending_single_clean.take() {
                                 let mut set = std::collections::BTreeSet::new();
                                 set.insert(id);
-                                self.start_job_with_ids(config, set, true);
+                                set
                             } else {
-                                self.start_job(config, true);
-                            }
+                                config.clean_selected.clone()
+                            };
+                            self.begin_clean_flow(config, ids);
                         }
                         if ui
                             .add(m3_outlined_button("Cancel", Vec2::new(92.0, 36.0), true))
@@ -499,6 +540,206 @@ impl CleanViewState {
                         }
                     });
                 });
+        }
+
+        if self.show_close_prompt {
+            let Some(current) = self.pending_close_apps.first().cloned() else {
+                self.show_close_prompt = false;
+                let exes = std::mem::take(&mut self.approved_close_exes);
+                let ids = self
+                    .pending_clean_ids
+                    .take()
+                    .unwrap_or_else(|| config.clean_selected.clone());
+                self.start_job_with_ids(config, ids, true, exes);
+                return;
+            };
+            let mut decision: Option<&'static str> = None;
+            modal_backdrop(ui.ctx(), "clean_close_apps_backdrop");
+            egui::Window::new("clean_close_app_dialog")
+                .order(egui::Order::Foreground)
+                .title_bar(false)
+                .collapsible(false)
+                .resizable(false)
+                .fixed_size([470.0, 178.0])
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .frame(
+                    egui::Frame::window(&ui.ctx().style())
+                        .rounding(Rounding::same(14.0))
+                        .inner_margin(egui::Margin::ZERO),
+                )
+                .show(ui.ctx(), |ui| {
+                    // Header bar with top-right close 'X' button (matches reference layout).
+                    let bar_h = 34.0;
+                    let (bar_rect, _) = ui.allocate_exact_size(
+                        Vec2::new(ui.available_width(), bar_h),
+                        egui::Sense::hover(),
+                    );
+                    ui.painter().rect_filled(
+                        bar_rect,
+                        Rounding {
+                            nw: 14.0,
+                            ne: 14.0,
+                            sw: 0.0,
+                            se: 0.0,
+                        },
+                        p.surface_container_highest,
+                    );
+                    let close_w = 44.0;
+                    let close_rect = egui::Rect::from_min_size(
+                        egui::pos2(bar_rect.right() - close_w, bar_rect.top()),
+                        Vec2::new(close_w, bar_h),
+                    );
+                    let close_resp = ui.interact(
+                        close_rect,
+                        ui.id().with("close_app_dlg_x"),
+                        egui::Sense::click(),
+                    );
+                    let close_fill = if close_resp.hovered() {
+                        p.danger
+                    } else {
+                        egui::Color32::from_rgb(199, 64, 64)
+                    };
+                    ui.painter().rect_filled(
+                        close_rect,
+                        Rounding {
+                            nw: 0.0,
+                            ne: 14.0,
+                            sw: 0.0,
+                            se: 0.0,
+                        },
+                        close_fill,
+                    );
+                    let c = close_rect.center();
+                    let arm = 4.5;
+                    let x_stroke = Stroke::new(2.0_f32, egui::Color32::WHITE);
+                    ui.painter()
+                        .line_segment([c + Vec2::new(-arm, -arm), c + Vec2::new(arm, arm)], x_stroke);
+                    ui.painter()
+                        .line_segment([c + Vec2::new(arm, -arm), c + Vec2::new(-arm, arm)], x_stroke);
+                    if close_resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if close_resp.clicked() {
+                        decision = Some("cancel");
+                    }
+
+                    // Body: two-line message on left, centered stacked Yes / No buttons on right.
+                    egui::Frame::none()
+                        .inner_margin(egui::Margin::symmetric(18.0, 14.0))
+                        .show(ui, |ui| {
+                            let row_w = ui.available_width();
+                            let btn_w = 96.0;
+                            let btn_h = 32.0;
+                            let btn_gap = 8.0;
+                            let col_gap = 16.0;
+                            let text_w = (row_w - btn_w - col_gap).max(160.0);
+                            let row_h = btn_h * 2.0 + btn_gap;
+
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 0.0;
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(text_w, row_h),
+                                    Layout::top_down(Align::Min),
+                                    |ui| {
+                                        ui.add(
+                                            egui::Label::new(body_text(
+                                                &format!(
+                                                    "{} needs to be closed to clean the {}.",
+                                                    current.display_name, current.rule_label
+                                                ),
+                                                13.0,
+                                                p.on_surface,
+                                            ))
+                                            .wrap(),
+                                        );
+                                        ui.add_space(10.0);
+                                        ui.add(
+                                            egui::Label::new(body_text(
+                                                &format!(
+                                                    "Do you want LiteCleaner to close {}?",
+                                                    current.display_name
+                                                ),
+                                                13.0,
+                                                p.on_surface,
+                                            ))
+                                            .wrap(),
+                                        );
+                                    },
+                                );
+                                ui.add_space(col_gap);
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(btn_w, row_h),
+                                    Layout::top_down(Align::Center),
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.y = 0.0;
+                                        if centered_dialog_button(
+                                            ui,
+                                            "Yes",
+                                            Vec2::new(btn_w, btn_h),
+                                            p.primary,
+                                            p.on_primary,
+                                        ) {
+                                            decision = Some("yes");
+                                        }
+                                        ui.add_space(btn_gap);
+                                        if centered_dialog_button(
+                                            ui,
+                                            "No",
+                                            Vec2::new(btn_w, btn_h),
+                                            p.secondary_container,
+                                            p.on_secondary_container,
+                                        ) {
+                                            decision = Some("no");
+                                        }
+                                    },
+                                );
+                            });
+                            ui.add_space(16.0);
+                            let mut skip_close = config.skip_close_prompt;
+                            if ui
+                                .checkbox(
+                                    &mut skip_close,
+                                    body_text(
+                                        "Do not show me this message again",
+                                        12.3,
+                                        p.on_surface_variant,
+                                    ),
+                                )
+                                .changed()
+                            {
+                                config.skip_close_prompt = skip_close;
+                                config.save();
+                            }
+                        });
+                });
+
+            if let Some(act) = decision {
+                match act {
+                    "cancel" => {
+                        self.pending_close_apps.clear();
+                        self.approved_close_exes.clear();
+                        self.pending_clean_ids = None;
+                        self.show_close_prompt = false;
+                    }
+                    "yes" | "no" => {
+                        if act == "yes" {
+                            self.approved_close_exes.push(current.exe_name);
+                        }
+                        self.pending_close_apps.remove(0);
+                        if config.skip_close_prompt || self.pending_close_apps.is_empty() {
+                            self.pending_close_apps.clear();
+                            let exes = std::mem::take(&mut self.approved_close_exes);
+                            let ids = self
+                                .pending_clean_ids
+                                .take()
+                                .unwrap_or_else(|| config.clean_selected.clone());
+                            self.show_close_prompt = false;
+                            self.start_job_with_ids(config, ids, true, exes);
+                        }
+                    }
+                    _ => {}
+                }
+            }
         }
 
         if self.show_custom_paths {
@@ -965,4 +1206,32 @@ impl CleanViewState {
                 }
             });
     }
+}
+
+fn centered_dialog_button(
+    ui: &mut Ui,
+    label: &str,
+    size: Vec2,
+    fill: egui::Color32,
+    fg: egui::Color32,
+) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    crate::ui::hand_on_hover(&resp);
+    let bg = if resp.is_pointer_button_down_on() {
+        fill.linear_multiply(0.88)
+    } else if resp.hovered() {
+        crate::ui::color_lerp(fill, egui::Color32::WHITE, 0.08)
+    } else {
+        fill
+    };
+    ui.painter()
+        .rect_filled(rect, Rounding::same(size.y * 0.5), bg);
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        label,
+        crate::ui::font_medium(13.0),
+        fg,
+    );
+    resp.clicked()
 }

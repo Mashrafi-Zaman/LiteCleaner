@@ -34,7 +34,10 @@ use windows_sys::Win32::UI::Shell::{
     SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI, SHERB_NOSOUND, SHFILEINFOW, SHGFI_ICON,
     SHGFI_LARGEICON, SHQUERYRBINFO,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, HICON, ICONINFO, SW_SHOWNORMAL};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    DestroyIcon, FindWindowExW, GetIconInfo, IsWindowVisible, PostMessageW, HICON, ICONINFO,
+    SW_SHOWNORMAL, WM_CLOSE,
+};
 
 /// Encode a Rust string as a null-terminated UTF-16 vector.
 pub fn to_wide(s: &str) -> Vec<u16> {
@@ -96,6 +99,137 @@ pub fn running_process_names() -> HashSet<String> {
         CloseHandle(snap);
     }
     set
+}
+
+/// Returns `true` if any visible Windows File Explorer folder window is currently open.
+/// Checks only `CabinetWClass` / `ExploreWClass` (never the desktop or taskbar shell).
+pub fn has_explorer_file_windows() -> bool {
+    for cls in ["CabinetWClass", "ExploreWClass"] {
+        let wide = to_wide(cls);
+        let mut prev = ptr::null_mut();
+        loop {
+            let hwnd = unsafe { FindWindowExW(ptr::null_mut(), prev, wide.as_ptr(), ptr::null()) };
+            if hwnd.is_null() {
+                break;
+            }
+            if unsafe { IsWindowVisible(hwnd) } != 0 {
+                return true;
+            }
+            prev = hwnd;
+        }
+    }
+    false
+}
+
+/// Gracefully close all open Windows File Explorer folder windows (`WM_CLOSE`).
+/// Leaves `explorer.exe`, the desktop, Start Menu, and taskbar untouched.
+pub fn close_explorer_file_windows() {
+    for cls in ["CabinetWClass", "ExploreWClass"] {
+        let wide = to_wide(cls);
+        let mut prev = ptr::null_mut();
+        let mut hwnds = Vec::new();
+        loop {
+            let hwnd = unsafe { FindWindowExW(ptr::null_mut(), prev, wide.as_ptr(), ptr::null()) };
+            if hwnd.is_null() {
+                break;
+            }
+            if unsafe { IsWindowVisible(hwnd) } != 0 {
+                hwnds.push(hwnd);
+            }
+            prev = hwnd;
+        }
+        for hwnd in hwnds {
+            unsafe {
+                PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            }
+        }
+    }
+}
+
+/// Safely close a list of running application executables (graceful first, then `/F /T` fallback).
+/// Handles the sentinel `"explorer_windows"` by closing only open File Explorer folder windows.
+/// Refuses to terminate critical Windows processes or LiteCleaner itself.
+pub fn close_running_processes(exes: &[String], cancel: &std::sync::atomic::AtomicBool) {
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+
+    if exes.iter().any(|e| e.eq_ignore_ascii_case("explorer_windows")) {
+        close_explorer_file_windows();
+        let deadline = Instant::now() + Duration::from_millis(1200);
+        while Instant::now() < deadline && has_explorer_file_windows() {
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const PROTECTED: &[&str] = &[
+        "explorer.exe",
+        "explorer_windows",
+        "svchost.exe",
+        "dwm.exe",
+        "csrss.exe",
+        "wininit.exe",
+        "winlogon.exe",
+        "services.exe",
+        "lsass.exe",
+        "smss.exe",
+        "system",
+        "litecleaner.exe",
+    ];
+
+    let targets: Vec<String> = exes
+        .iter()
+        .map(|e| e.trim().to_ascii_lowercase())
+        .filter(|e| !e.is_empty() && !PROTECTED.contains(&e.as_str()))
+        .collect();
+    if targets.is_empty() {
+        return;
+    }
+
+    // 1. Attempt graceful close first.
+    for exe in &targets {
+        if cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        let _ = Command::new("taskkill.exe")
+            .args(["/IM", exe])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+    }
+
+    // 2. Wait up to 1.5s for graceful exit.
+    let deadline = Instant::now() + Duration::from_millis(1500);
+    while Instant::now() < deadline {
+        if cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        let active = running_process_names();
+        if targets.iter().all(|t| !active.contains(t)) {
+            std::thread::sleep(Duration::from_millis(200));
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+
+    // 3. Force-close any stubborn remaining processes (including helper/renderer children).
+    let active = running_process_names();
+    for exe in &targets {
+        if cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        if active.contains(exe) {
+            let _ = Command::new("taskkill.exe")
+                .args(["/F", "/IM", exe, "/T"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output();
+        }
+    }
+    std::thread::sleep(Duration::from_millis(250));
 }
 
 /// Query Recycle Bin item count and total size in bytes across all drives.

@@ -1613,18 +1613,45 @@ pub fn build_rules() -> Vec<CleanRule> {
             path: local.join("Microsoft").join("OIS"),
         }],
     });
+    let tg_store = packages.join("TelegramMessengerLLP.TelegramDesktop_t4vj0pshhgkwm");
     rules.push(CleanRule {
         id: "app.misc.telegram",
         tab: CleanTab::Applications,
         group: "Applications",
         label: "Telegram",
-        description: "Telegram Desktop temporary media cache (keeps login & chats).",
+        description: "Telegram Desktop & Store temporary media cache (keeps login & chats).",
         default_checked: false,
         caution: None,
         process_names: &["telegram.exe"],
-        targets: vec![CleanTarget::DirContents {
-            path: roaming.join("Telegram Desktop").join("tdata").join("user_data").join("cache"),
-        }],
+        targets: vec![
+            CleanTarget::DirContents {
+                path: roaming.join("Telegram Desktop").join("tdata").join("user_data").join("cache"),
+            },
+            CleanTarget::DirContents {
+                path: tg_store
+                    .join("LocalCache")
+                    .join("Roaming")
+                    .join("Telegram Desktop UWP")
+                    .join("tdata")
+                    .join("user_data")
+                    .join("cache"),
+            },
+            CleanTarget::DirContents {
+                path: tg_store
+                    .join("LocalCache")
+                    .join("Roaming")
+                    .join("Telegram Desktop UWP")
+                    .join("tdata")
+                    .join("user_data")
+                    .join("media_cache"),
+            },
+            CleanTarget::DirContents {
+                path: tg_store.join("TempState"),
+            },
+            CleanTarget::DirContents {
+                path: tg_store.join("AC").join("Temp"),
+            },
+        ],
     });
 
     // -------------------------------------------------------------------------
@@ -2066,6 +2093,7 @@ fn detect_installed_apps() -> HashSet<String> {
         ]),
         ("telegram", &[
             roaming.join("Telegram Desktop\\Telegram.exe"),
+            local.join("Packages\\TelegramMessengerLLP.TelegramDesktop_t4vj0pshhgkwm"),
         ]),
         ("qbittorrent", &[
             pf.join("qBittorrent\\qbittorrent.exe"),
@@ -2125,7 +2153,7 @@ fn detect_installed_apps() -> HashSet<String> {
             };
             let l = name.to_ascii_lowercase();
             if l.contains("google chrome") { found.insert("chrome".into()); }
-            if l.contains("microsoft edge") { found.insert("edge".into()); }
+            if l.contains("microsoft edge") && !l.contains("webview") { found.insert("edge".into()); }
             if l.contains("mozilla firefox") { found.insert("firefox".into()); }
             if l.contains("brave") { found.insert("brave".into()); }
             if l.contains("opera") { found.insert("opera".into()); }
@@ -2142,6 +2170,35 @@ fn detect_installed_apps() -> HashSet<String> {
             if l.contains("anydesk") { found.insert("anydesk".into()); }
             if l.contains("nvidia") { found.insert("nvidia".into()); }
             if l.contains("itunes") || l.contains("apple software") || l.contains("icloud") { found.insert("apple".into()); }
+        }
+    }
+
+    // 3. CCleaner-style registry key presence detection for Apple, OneDrive, and Office Picture Manager.
+    let reg_checks: &[(&str, &[(RegHive, &str, RegView)])] = &[
+        ("apple", &[
+            (RegHive::Hkcu, "Software\\Apple Inc.", RegView::Default),
+            (RegHive::Hklm, "SOFTWARE\\Apple Inc.", RegView::Key64),
+            (RegHive::Hklm, "SOFTWARE\\Apple Inc.", RegView::Key32),
+            (RegHive::Hkcu, "Software\\Apple Computer, Inc.", RegView::Default),
+            (RegHive::Hklm, "SOFTWARE\\Apple Computer, Inc.", RegView::Key64),
+        ]),
+        ("onedrive", &[
+            (RegHive::Hkcu, "Software\\Microsoft\\OneDrive", RegView::Default),
+            (RegHive::Hklm, "SOFTWARE\\Microsoft\\OneDrive", RegView::Key64),
+        ]),
+        ("ois", &[
+            (RegHive::Hkcu, "Software\\Microsoft\\Office\\16.0\\OIS", RegView::Default),
+            (RegHive::Hkcu, "Software\\Microsoft\\Office\\15.0\\OIS", RegView::Default),
+            (RegHive::Hkcu, "Software\\Microsoft\\Office\\14.0\\OIS", RegView::Default),
+            (RegHive::Hkcu, "Software\\Microsoft\\Office\\12.0\\OIS", RegView::Default),
+        ]),
+    ];
+    for &(tag, keys) in reg_checks {
+        if keys
+            .iter()
+            .any(|&(h, sub, view)| crate::win_util::reg_key_exists(h, sub, view))
+        {
+            found.insert(tag.to_string());
         }
     }
 
@@ -2313,6 +2370,65 @@ pub struct CleanOptions {
     pub exclude_paths: Vec<String>,
     pub cookies_to_keep: Vec<String>,
     pub secure_delete: bool,
+    /// Executables to close on the worker thread before starting cleanup.
+    pub close_exes: Vec<String>,
+}
+
+/// A currently running application that conflicts with one or more selected cleanup rules.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunningAppConflict {
+    pub display_name: String,
+    pub rule_label: String,
+    pub exe_name: String,
+}
+
+fn rule_app_display_name(rule: &CleanRule) -> String {
+    match rule.group {
+        "Applications" | "Internet" | "Multimedia" | "Utilities" | "Windows" => rule
+            .label
+            .strip_suffix(" Cache")
+            .unwrap_or(rule.label)
+            .to_string(),
+        g => g.to_string(),
+    }
+}
+
+/// Detect running applications associated with the currently selected Custom Clean rules.
+pub fn running_apps_for_rules(
+    rules: &[CleanRule],
+    selected: &BTreeSet<String>,
+) -> Vec<RunningAppConflict> {
+    let active = running_process_names();
+    let explorer_open = crate::win_util::has_explorer_file_windows();
+    let mut seen_exes = HashSet::new();
+    let mut conflicts = Vec::new();
+    for rule in rules {
+        if !selected.contains(rule.id) {
+            continue;
+        }
+        if explorer_open
+            && rule.group == "Windows Explorer"
+            && seen_exes.insert("explorer_windows".to_string())
+        {
+            conflicts.push(RunningAppConflict {
+                display_name: "Windows Explorer".to_string(),
+                rule_label: rule.label.to_string(),
+                exe_name: "explorer_windows".to_string(),
+            });
+            continue;
+        }
+        for &proc_name in rule.process_names {
+            let lower = proc_name.to_ascii_lowercase();
+            if active.contains(&lower) && seen_exes.insert(lower.clone()) {
+                conflicts.push(RunningAppConflict {
+                    display_name: rule_app_display_name(rule),
+                    rule_label: rule.label.to_string(),
+                    exe_name: lower,
+                });
+            }
+        }
+    }
+    conflicts
 }
 
 /// Run Analyze (`delete = false`) or Run Cleaner (`delete = true`) on a background thread.
@@ -2335,6 +2451,16 @@ pub fn spawn_clean_job(
     }
     std::thread::spawn(move || {
         let start = Instant::now();
+        if delete && !options.close_exes.is_empty() && !cancel.load(Ordering::Relaxed) {
+            let _ = tx.send(CleanProgress::Step {
+                fraction: 0.0,
+                current_label: format!(
+                    "Closing {} running application(s)...",
+                    options.close_exes.len()
+                ),
+            });
+            crate::win_util::close_running_processes(&options.close_exes, &cancel);
+        }
         let active_procs = running_process_names();
         let todo: Vec<&CleanRule> = rules.iter().filter(|r| selected.contains(r.id)).collect();
         let total_rules = todo.len().max(1);
