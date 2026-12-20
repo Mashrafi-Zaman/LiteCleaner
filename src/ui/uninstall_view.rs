@@ -310,21 +310,10 @@ impl UninstallViewState {
                         match run_uninstall(pr) {
                             Ok(Some(rx)) => {
                                 self.watch_rxs.push(rx);
-                                *toast = Some((
-                                    format!(
-                                        "Launched uninstaller for '{}'. List will refresh automatically.",
-                                        pr.name
-                                    ),
-                                    false,
-                                ));
                             }
                             Ok(None) => {
                                 self.pending_refresh = true;
                                 self.rules_dirty = true;
-                                *toast = Some((
-                                    format!("Uninstalled Store app '{}'.", pr.name),
-                                    false,
-                                ));
                             }
                             Err(e) => *toast = Some((e, true)),
                         }
@@ -685,21 +674,10 @@ impl UninstallViewState {
                 "uninstall" => match run_uninstall(&pr) {
                     Ok(Some(rx)) => {
                         self.watch_rxs.push(rx);
-                        *toast = Some((
-                            format!(
-                                "Launched uninstaller for '{}'. List will refresh automatically.",
-                                pr.name
-                            ),
-                            false,
-                        ));
                     }
                     Ok(None) => {
                         self.refresh(config);
                         self.rules_dirty = true;
-                        *toast = Some((
-                            format!("Uninstalled Store app '{}'.", pr.name),
-                            false,
-                        ));
                     }
                     Err(e) => *toast = Some((e, true)),
                 },
