@@ -38,6 +38,7 @@ pub struct RegistryViewState {
     pub selected_row: Option<usize>,
     pub show_review_modal: bool,
     pub show_exclusions_modal: bool,
+    pub notice: Option<(String, bool)>,
     sort_col: Option<RegSortCol>,
     sort_asc: bool,
 }
@@ -55,6 +56,7 @@ impl RegistryViewState {
             selected_row: None,
             show_review_modal: false,
             show_exclusions_modal: false,
+            notice: None,
             sort_col: None,
             sort_asc: true,
         }
@@ -124,6 +126,7 @@ impl RegistryViewState {
     fn start_scan(&mut self, config: &AppConfig) {
         self.issues.clear();
         self.selected_row = None;
+        self.notice = None;
         self.scanning = true;
         self.progress = 0.0;
         self.status_text = "Starting registry scan...".to_string();
@@ -142,7 +145,6 @@ impl RegistryViewState {
         &mut self,
         ctx: &egui::Context,
         config: &AppConfig,
-        toast: &mut Option<(String, bool)>,
         p: Palette,
     ) {
         let selected_count = self.issues.iter().filter(|i| i.selected).count();
@@ -249,12 +251,12 @@ impl RegistryViewState {
                                 }
                                 match std::fs::write(&path, out) {
                                     Ok(()) => {
-                                        *toast = Some((
+                                        self.notice = Some((
                                             format!("Exported {} registry issue(s).", self.issues.len()),
                                             false,
                                         ))
                                     }
-                                    Err(e) => *toast = Some((format!("Export failed: {e}"), true)),
+                                    Err(e) => self.notice = Some((format!("Export failed: {e}"), true)),
                                 }
                             }
                         }
@@ -357,7 +359,6 @@ impl RegistryViewState {
         &mut self,
         ui: &mut Ui,
         config: &mut AppConfig,
-        toast: &mut Option<(String, bool)>,
         p: Palette,
     ) {
         ui.horizontal_wrapped(|ui| {
@@ -401,7 +402,7 @@ impl RegistryViewState {
                                 let excl = self.issues.remove(idx).exclusion_id();
                                 config.add_exclusion(excl);
                                 self.selected_row = None;
-                                *toast = Some(("Added item to exclusions.".to_string(), false));
+                                self.notice = Some(("Added item to exclusions.".to_string(), false));
                             }
                         }
                     }
@@ -420,6 +421,25 @@ impl RegistryViewState {
         });
 
         ui.add_space(6.0);
+
+        let avail_w = ui.available_width();
+        let notice_reserve_h = self
+            .notice
+            .as_ref()
+            .map(|(msg, _)| {
+                let inner_w = (avail_w - 28.0).max(200.0);
+                let badge_w = 56.0;
+                let btn_w = 72.0;
+                let text_max_w = (inner_w - badge_w - btn_w - 24.0).max(120.0);
+                let g = ui.painter().layout(
+                    msg.clone(),
+                    crate::ui::font_regular(12.8),
+                    p.on_surface,
+                    text_max_w,
+                );
+                g.size().y.max(28.0) + 22.0 + 12.0
+            })
+            .unwrap_or(0.0);
 
         if self.issues.is_empty() && !self.scanning {
             egui::Frame::none()
@@ -442,6 +462,8 @@ impl RegistryViewState {
         } else {
             let mut clicked_sort: Option<RegSortCol> = None;
             let mut ctx_action: Option<(usize, &'static str)> = None;
+            let table_h = (ui.available_height() - notice_reserve_h).max(140.0);
+            let max_scroll_h = (table_h - 44.0).max(90.0);
             egui::Frame::none()
                 .fill(p.surface_container)
                 .stroke(Stroke::new(1.0_f32, p.outline_variant))
@@ -451,6 +473,7 @@ impl RegistryViewState {
                     TableBuilder::new(ui)
                         .striped(true)
                         .resizable(true)
+                        .max_scroll_height(max_scroll_h)
                         .cell_layout(Layout::left_to_right(Align::Center))
                         .column(Column::exact(30.0))
                         .column(Column::initial(190.0).at_least(110.0).resizable(true).clip(true))
@@ -601,13 +624,13 @@ impl RegistryViewState {
                             if !fixed.is_empty() {
                                 self.issues.remove(idx);
                                 self.selected_row = None;
-                                *toast = Some(("Fixed selected issue.".to_string(), false));
+                                self.notice = Some(("Fixed selected issue.".to_string(), false));
                                 self.status_text = format!(
                                     "Fixed 1 issue — {} remaining.",
                                     self.issues.len()
                                 );
                             } else {
-                                *toast = Some((
+                                self.notice = Some((
                                     sum.first_error
                                         .unwrap_or_else(|| "Failed to fix issue.".to_string()),
                                     true,
@@ -618,7 +641,7 @@ impl RegistryViewState {
                             let excl = self.issues.remove(idx).exclusion_id();
                             config.add_exclusion(excl);
                             self.selected_row = None;
-                            *toast = Some(("Added item to exclusions.".to_string(), false));
+                            self.notice = Some(("Added item to exclusions.".to_string(), false));
                         }
                         "regedit" => {
                             if let Err(e) = crate::win_util::open_in_regedit(
@@ -626,7 +649,7 @@ impl RegistryViewState {
                                 &self.issues[idx].subkey,
                                 self.issues[idx].view,
                             ) {
-                                *toast = Some((e, true));
+                                self.notice = Some((e, true));
                             }
                         }
                         _ => {}
@@ -641,6 +664,125 @@ impl RegistryViewState {
                     self.sort_asc = true;
                 }
                 self.apply_sort();
+            }
+        }
+
+        // Inline status/result section displayed below the Registry card/table instead of a top popup.
+        if let Some((msg, is_err)) = self.notice.clone() {
+            ui.add_space(10.0);
+            let (fill, border, badge_txt, badge_col) = if is_err {
+                (p.error_container, p.danger, "ERROR", p.danger)
+            } else {
+                (p.surface_container, p.outline_variant, "DONE", p.success)
+            };
+            let mut dismiss = false;
+            egui::Frame::none()
+                .fill(fill)
+                .stroke(Stroke::new(1.0_f32, border))
+                .rounding(Rounding::same(16.0))
+                .inner_margin(egui::Margin::symmetric(14.0, 10.0))
+                .show(ui, |ui| {
+                    let inner_w = ui.available_width();
+                    let badge_h = 22.0;
+                    let badge_pad_x = 10.0;
+                    let badge_galley = ui.painter().layout_no_wrap(
+                        badge_txt.to_string(),
+                        crate::ui::font_bold(10.5),
+                        badge_col,
+                    );
+                    let badge_w = (badge_galley.size().x + badge_pad_x * 2.0).max(52.0);
+                    let btn_w = 72.0;
+                    let btn_h = 28.0;
+                    let gap = 12.0;
+                    let text_max_w = (inner_w - badge_w - btn_w - gap * 2.0).max(120.0);
+                    let msg_galley = ui.painter().layout(
+                        msg.clone(),
+                        crate::ui::font_regular(12.8),
+                        p.on_surface,
+                        text_max_w,
+                    );
+                    let row_h = msg_galley.size().y.max(btn_h);
+                    let (row_rect, _) =
+                        ui.allocate_exact_size(Vec2::new(inner_w, row_h), egui::Sense::hover());
+                    let cy = row_rect.center().y;
+
+                    // Vertically centered badge pill
+                    let badge_rect = egui::Rect::from_min_size(
+                        egui::pos2(row_rect.left(), cy - badge_h * 0.5),
+                        Vec2::new(badge_w, badge_h),
+                    );
+                    ui.painter().rect(
+                        badge_rect,
+                        Rounding::same(badge_h * 0.5),
+                        egui::Color32::from_rgba_unmultiplied(
+                            badge_col.r(),
+                            badge_col.g(),
+                            badge_col.b(),
+                            30,
+                        ),
+                        Stroke::new(
+                            1.0_f32,
+                            egui::Color32::from_rgba_unmultiplied(
+                                badge_col.r(),
+                                badge_col.g(),
+                                badge_col.b(),
+                                120,
+                            ),
+                        ),
+                    );
+                    ui.painter().galley(
+                        egui::pos2(
+                            badge_rect.center().x - badge_galley.size().x * 0.5,
+                            badge_rect.center().y - badge_galley.size().y * 0.5,
+                        ),
+                        badge_galley,
+                        badge_col,
+                    );
+
+                    // Vertically centered wrapped message
+                    let msg_pos = egui::pos2(
+                        badge_rect.right() + gap,
+                        cy - msg_galley.size().y * 0.5,
+                    );
+                    ui.painter().galley(msg_pos, msg_galley, p.on_surface);
+
+                    // Vertically centered Dismiss button flush right
+                    let btn_rect = egui::Rect::from_min_size(
+                        egui::pos2(row_rect.right() - btn_w, cy - btn_h * 0.5),
+                        Vec2::new(btn_w, btn_h),
+                    );
+                    let btn_resp = ui.interact(
+                        btn_rect,
+                        ui.id().with("reg_notice_dismiss"),
+                        egui::Sense::click(),
+                    );
+                    crate::ui::hand_on_hover(&btn_resp);
+                    let btn_fill = if btn_resp.is_pointer_button_down_on() {
+                        p.surface_container_highest
+                    } else if btn_resp.hovered() {
+                        p.surface_container_high
+                    } else {
+                        egui::Color32::TRANSPARENT
+                    };
+                    ui.painter().rect(
+                        btn_rect,
+                        Rounding::same(btn_h * 0.5),
+                        btn_fill,
+                        Stroke::new(1.0_f32, p.outline_variant),
+                    );
+                    ui.painter().text(
+                        btn_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "Dismiss",
+                        crate::ui::font_medium(12.5),
+                        p.on_surface,
+                    );
+                    if btn_resp.clicked() {
+                        dismiss = true;
+                    }
+                });
+            if dismiss {
+                self.notice = None;
             }
         }
 
@@ -702,10 +844,13 @@ impl RegistryViewState {
                                     self.issues.iter().filter(|i| i.selected).collect();
                                 match backup_issues_to_reg(&selected_refs, &path) {
                                     Ok(()) => {
-                                        self.run_fix(toast);
+                                        self.run_fix();
                                         self.show_review_modal = false;
                                     }
-                                    Err(e) => *toast = Some((e, true)),
+                                    Err(e) => {
+                                        self.notice = Some((e, true));
+                                        self.show_review_modal = false;
+                                    }
                                 }
                             }
                         }
@@ -713,7 +858,7 @@ impl RegistryViewState {
                             .add(m3_secondary_button("No (Fix Only)", Vec2::new(112.0, 36.0), true))
                             .clicked()
                         {
-                            self.run_fix(toast);
+                            self.run_fix();
                             self.show_review_modal = false;
                         }
                         if ui
@@ -788,7 +933,7 @@ impl RegistryViewState {
         }
     }
 
-    fn run_fix(&mut self, toast: &mut Option<(String, bool)>) {
+    fn run_fix(&mut self) {
         let (summary, fixed_indices) = fix_issues(&self.issues);
         for idx in fixed_indices.into_iter().rev() {
             self.issues.remove(idx);
@@ -796,7 +941,7 @@ impl RegistryViewState {
         self.selected_row = None;
         if summary.failed > 0 {
             let err = summary.first_error.unwrap_or_default();
-            *toast = Some((
+            self.notice = Some((
                 format!(
                     "Fixed {} issue(s), {} failed. {err}",
                     summary.fixed, summary.failed
@@ -804,7 +949,7 @@ impl RegistryViewState {
                 true,
             ));
         } else {
-            *toast = Some((
+            self.notice = Some((
                 format!("Successfully fixed {} registry issue(s).", summary.fixed),
                 false,
             ));

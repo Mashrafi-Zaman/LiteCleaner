@@ -277,8 +277,7 @@ impl eframe::App for LiteCleanerApp {
                     });
             }
             ActiveTool::Registry => {
-                self.registry_view
-                    .show_bottom_bar(ctx, &self.config, &mut self.toast_buf, p);
+                self.registry_view.show_bottom_bar(ctx, &self.config, p);
                 self.registry_view
                     .show_left_panel(ctx, &mut self.config, &mut self.icons, p);
                 egui::CentralPanel::default()
@@ -288,12 +287,8 @@ impl eframe::App for LiteCleanerApp {
                             .inner_margin(egui::Margin::same(12.0)),
                     )
                     .show(ctx, |ui| {
-                        self.registry_view.show_main_panel(
-                            ui,
-                            &mut self.config,
-                            &mut self.toast_buf,
-                            p,
-                        );
+                        self.registry_view
+                            .show_main_panel(ui, &mut self.config, p);
                     });
             }
         }
