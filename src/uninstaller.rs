@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 
 use crate::format::{format_bytes, format_install_date};
 use crate::win_util::{
-    expand_env_vars, launch_uninstall_command, open_with_shell, reg_delete_tree, RegHive, RegKey,
-    RegView,
+    expand_env_vars, launch_uninstall_command, open_with_shell, reg_delete_tree, reg_key_exists,
+    spawn_uninstall_command, RegHive, RegKey, RegView,
 };
 
 #[derive(Debug, Clone)]
@@ -307,7 +307,11 @@ pub fn normalize_msi_uninstall(cmd: &str) -> String {
     cmd.to_string()
 }
 
-pub fn run_uninstall(program: &InstalledProgram) -> Result<(), String> {
+/// Launch a program's uninstaller and return an optional watcher channel that fires when the
+/// uninstaller exits (and again if a stub spawned a child wizard that removes the registry key later).
+pub fn run_uninstall(
+    program: &InstalledProgram,
+) -> Result<Option<crossbeam_channel::Receiver<String>>, String> {
     if program.is_store_app {
         use std::os::windows::process::CommandExt;
         use std::process::Command;
@@ -325,7 +329,7 @@ pub fn run_uninstall(program: &InstalledProgram) -> Result<(), String> {
             .output()
             .map_err(|e| format!("Failed to remove Store app: {e}"))?;
         if output.status.success() {
-            return Ok(());
+            return Ok(None);
         } else {
             return Err(format!(
                 "Failed to remove Store app: {}",
@@ -339,7 +343,33 @@ pub fn run_uninstall(program: &InstalledProgram) -> Result<(), String> {
         &program.uninstall_string
     };
     let normalized = normalize_msi_uninstall(cmd);
-    launch_uninstall_command(&normalized)
+    let mut child = spawn_uninstall_command(&normalized)?;
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let hive = program.hive;
+    let view = program.view;
+    let subkey = program.subkey.clone();
+    let name = program.name.clone();
+
+    std::thread::spawn(move || {
+        // 1. Wait for the launched uninstaller process to finish and trigger an immediate refresh.
+        let _ = child.wait();
+        let _ = tx.send(name.clone());
+
+        // 2. If the entry still exists (e.g. NSIS/Inno stub spawned a child GUI wizard),
+        //    keep watching lightly for up to 3 minutes and auto-refresh once removed.
+        if !subkey.is_empty() && reg_key_exists(hive, &subkey, view) {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+            while std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(1500));
+                if !reg_key_exists(hive, &subkey, view) {
+                    let _ = tx.send(name);
+                    break;
+                }
+            }
+        }
+    });
+
+    Ok(Some(rx))
 }
 
 pub fn run_repair(program: &InstalledProgram) -> Result<(), String> {

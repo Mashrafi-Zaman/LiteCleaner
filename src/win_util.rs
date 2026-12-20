@@ -289,8 +289,8 @@ pub fn open_with_shell(path: &str) {
     }
 }
 
-/// Run an elevated command or shell execute for uninstall strings.
-pub fn launch_uninstall_command(cmd: &str) -> Result<(), String> {
+/// Spawn an elevated command or shell execute for uninstall strings and return its handle.
+pub fn spawn_uninstall_command(cmd: &str) -> Result<std::process::Child, String> {
     let trimmed = cmd.trim();
     if trimmed.is_empty() {
         return Err("Empty uninstall command.".to_string());
@@ -309,15 +309,18 @@ pub fn launch_uninstall_command(cmd: &str) -> Result<(), String> {
     }
     command
         .spawn()
-        .map(|_| ())
         .or_else(|_| {
             // Fallback through cmd.exe wrapped in outer quotes so paths with spaces work.
             Command::new("cmd.exe")
                 .raw_arg(format!("/C \"{trimmed}\""))
                 .spawn()
-                .map(|_| ())
         })
         .map_err(|e| format!("Failed to launch uninstaller: {e}"))
+}
+
+/// Run an elevated command or shell execute for uninstall strings.
+pub fn launch_uninstall_command(cmd: &str) -> Result<(), String> {
+    spawn_uninstall_command(cmd).map(|_| ())
 }
 
 /// Split a Windows command line into `(executable, rest_of_args)`.

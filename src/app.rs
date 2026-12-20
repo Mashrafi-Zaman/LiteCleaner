@@ -91,6 +91,10 @@ impl eframe::App for LiteCleanerApp {
         self.icons.reset_frame_budget();
         self.clean_view.poll(ctx);
         self.uninstall_view.poll(ctx, &mut self.toast_buf);
+        if self.uninstall_view.rules_dirty {
+            self.uninstall_view.rules_dirty = false;
+            self.clean_view.refresh_rules();
+        }
         self.registry_view.poll(ctx);
 
         let p = sync_theme(ctx, self.config.theme_mode);

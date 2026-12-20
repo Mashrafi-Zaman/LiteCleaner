@@ -40,6 +40,8 @@ pub struct UninstallViewState {
     rename_input: String,
     show_delete_confirm: bool,
     pending_refresh: bool,
+    watch_rxs: Vec<Receiver<String>>,
+    pub rules_dirty: bool,
 }
 
 impl UninstallViewState {
@@ -57,10 +59,38 @@ impl UninstallViewState {
             rename_input: String::new(),
             show_delete_confirm: false,
             pending_refresh: false,
+            watch_rxs: Vec::new(),
+            rules_dirty: false,
         }
     }
 
     pub fn poll(&mut self, ctx: &egui::Context, toast: &mut Option<(String, bool)>) {
+        // Poll active uninstall watcher threads so list auto-refreshes when uninstall finishes.
+        if !self.watch_rxs.is_empty() {
+            let mut should_refresh = false;
+            self.watch_rxs.retain(|rx| {
+                let mut alive = true;
+                loop {
+                    match rx.try_recv() {
+                        Ok(_name) => should_refresh = true,
+                        Err(crossbeam_channel::TryRecvError::Empty) => break,
+                        Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                            alive = false;
+                            break;
+                        }
+                    }
+                }
+                alive
+            });
+            if should_refresh {
+                self.pending_refresh = true;
+                self.rules_dirty = true;
+            }
+            if !self.watch_rxs.is_empty() {
+                ctx.request_repaint_after(Duration::from_millis(250));
+            }
+        }
+
         let Some(rx) = self.refresh_rx.as_ref() else {
             return;
         };
@@ -278,22 +308,23 @@ impl UninstallViewState {
                 {
                     if let Some(ref pr) = selected_prog {
                         match run_uninstall(pr) {
-                            Ok(()) => {
-                                if pr.is_store_app {
-                                    self.pending_refresh = true;
-                                    *toast = Some((
-                                        format!("Uninstalled Store app '{}'.", pr.name),
-                                        false,
-                                    ));
-                                } else {
-                                    *toast = Some((
-                                        format!(
-                                            "Launched uninstaller for '{}'. Click Refresh when done.",
-                                            pr.name
-                                        ),
-                                        false,
-                                    ));
-                                }
+                            Ok(Some(rx)) => {
+                                self.watch_rxs.push(rx);
+                                *toast = Some((
+                                    format!(
+                                        "Launched uninstaller for '{}'. List will refresh automatically.",
+                                        pr.name
+                                    ),
+                                    false,
+                                ));
+                            }
+                            Ok(None) => {
+                                self.pending_refresh = true;
+                                self.rules_dirty = true;
+                                *toast = Some((
+                                    format!("Uninstalled Store app '{}'.", pr.name),
+                                    false,
+                                ));
                             }
                             Err(e) => *toast = Some((e, true)),
                         }
@@ -365,7 +396,7 @@ impl UninstallViewState {
         p: Palette,
     ) {
         self.ensure_loaded(config);
-        if self.pending_refresh {
+        if self.pending_refresh && !self.loading {
             self.pending_refresh = false;
             self.refresh(config);
         }
@@ -652,22 +683,23 @@ impl UninstallViewState {
             self.selected_id = Some(pr.unique_id());
             match action {
                 "uninstall" => match run_uninstall(&pr) {
-                    Ok(()) => {
-                        if pr.is_store_app {
-                            self.refresh(config);
-                            *toast = Some((
-                                format!("Uninstalled Store app '{}'.", pr.name),
-                                false,
-                            ));
-                        } else {
-                            *toast = Some((
-                                format!(
-                                    "Launched uninstaller for '{}'. Click Refresh when done.",
-                                    pr.name
-                                ),
-                                false,
-                            ));
-                        }
+                    Ok(Some(rx)) => {
+                        self.watch_rxs.push(rx);
+                        *toast = Some((
+                            format!(
+                                "Launched uninstaller for '{}'. List will refresh automatically.",
+                                pr.name
+                            ),
+                            false,
+                        ));
+                    }
+                    Ok(None) => {
+                        self.refresh(config);
+                        self.rules_dirty = true;
+                        *toast = Some((
+                            format!("Uninstalled Store app '{}'.", pr.name),
+                            false,
+                        ));
                     }
                     Err(e) => *toast = Some((e, true)),
                 },
@@ -796,6 +828,7 @@ impl UninstallViewState {
                                             false,
                                         ));
                                         self.selected_id = None;
+                                        self.rules_dirty = true;
                                         self.refresh(config);
                                     }
                                     Err(e) => *toast = Some((e, true)),
